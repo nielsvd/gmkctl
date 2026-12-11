@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>gmkctl</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">gmkctl</div>
+  <div class="header-right">
+    <div class="device-pill">
+      <span class="dot" id="dev-dot"></span>
+      <span id="dev-label">Not connected</span>
+    </div>
+    <button class="btn btn-primary" id="connect-btn">Connect Keyboard</button>
+  </div>
+</header>
+
+<div class="shell">
+  <div class="banner" id="compat-banner"></div>
+
+  <nav>
+    <button class="active" data-tab="display">Display</button>
+    <button data-tab="lighting">Lighting</button>
+    <button data-tab="clock">Clock</button>
+    <button data-tab="status">Status</button>
+  </nav>
+
+  <section class="tab active" id="tab-display">
+    <div class="card">
+      <h2>Active Display</h2>
+      <div class="seg" id="display-slot-seg">
+        <button data-slot="0">Clock</button>
+        <button data-slot="1">Slot 0</button>
+        <button data-slot="2">Slot 1</button>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Slot 0 (240x135)</h2>
+        <div class="preview-box" id="prev-0">No image selected</div>
+        <div class="btn-row">
+          <input type="file" id="file-0" accept="image/*" style="display:none">
+          <button class="btn" id="pick-0">Choose Image / GIF</button>
+          <button class="btn" id="clear-0" style="display:none">Clear</button>
+        </div>
+        <div class="muted" id="name-0" style="margin-top:6px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>Slot 1 (240x135)</h2>
+        <div class="preview-box" id="prev-1">No image selected</div>
+        <div class="btn-row">
+          <input type="file" id="file-1" accept="image/*" style="display:none">
+          <button class="btn" id="pick-1">Choose Image / GIF</button>
+          <button class="btn" id="clear-1" style="display:none">Clear</button>
+        </div>
+        <div class="muted" id="name-1" style="margin-top:6px;"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Upload Options</h2>
+      <div class="grid-2">
+        <div class="field">
+          <label for="upload-fit">Resize Mode</label>
+          <select id="upload-fit">
+            <option value="cover">Cover (crop to fill 240x135)</option>
+            <option value="contain">Contain (letterbox with black)</option>
+            <option value="stretch">Stretch (fill without cropping)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="upload-ms">Animation Delay (GIFs)</label>
+          <div class="range-row">
+            <input type="range" id="upload-ms" min="60" max="1000" step="10" value="100">
+            <span class="range-val" id="upload-ms-val">100 ms</span>
+          </div>
+        </div>
+      </div>
+      <div class="field" style="margin-top:12px;">
+        <button class="btn btn-primary" id="upload-btn" disabled>Upload to Keyboard</button>
+        <span class="muted" style="margin-left:10px;">Uploads overwrite both slots (max 36 frames total).</span>
+        <div class="progress" id="upload-progress"><div class="progress-bar" id="upload-progress-bar"></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-lighting">
+    <div class="card">
+      <h2>Presets</h2>
+      <div class="btn-row" id="preset-buttons"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Underglow</h2>
+        <div class="field">
+          <label for="ug-effect">Effect</label>
+          <select id="ug-effect"></select>
+        </div>
+        <div class="field">
+          <label for="ug-brightness">Brightness</label>
+          <div class="range-row">
+            <input type="range" id="ug-brightness" min="0" max="9" value="5">
+            <span class="range-val" id="ug-brightness-val">5</span>
+          </div>
+        </div>
+        <div class="field">
+          <label for="ug-speed">Speed (0 = fast, 9 = slow)</label>
+          <div class="range-row">
+            <input type="range" id="ug-speed" min="0" max="9" value="3">
+            <span class="range-val" id="ug-speed-val">3</span>
+          </div>
+        </div>
+        <div class="field">
+          <label>Color</label>
+          <div class="swatches" id="ug-swatches"></div>
+        </div>
+        <div class="field" style="display:flex; gap:18px; margin-top:10px;">
+          <label class="check-row"><input type="checkbox" id="ug-rainbow"> Rainbow</label>
+          <label class="check-row"><input type="checkbox" id="ug-orientation"> Reverse direction</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Indicator LED &amp; Keys</h2>
+        <div class="field">
+          <label for="led-mode">Mode</label>
+          <select id="led-mode"></select>
+        </div>
+        <div class="field">
+          <label>Color</label>
+          <div class="swatches" id="led-swatches"></div>
+        </div>
+        <div class="field">
+          <label for="led-saturation">Saturation</label>
+          <div class="range-row">
+            <input type="range" id="led-saturation" min="0" max="9" value="5">
+            <span class="range-val" id="led-saturation-val">5</span>
+          </div>
+        </div>
+        <div class="field" style="display:flex; gap:18px; margin-top:10px;">
+          <label class="check-row"><input type="checkbox" id="led-rainbow"> Rainbow</label>
+          <label class="check-row"><input type="checkbox" id="winlock"> Win-key lock</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <button class="btn btn-primary" id="apply-lighting-btn" disabled>Apply Lighting</button>
+      <button class="btn" id="reload-config-btn" disabled>Reload from Keyboard</button>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-clock">
+    <div class="card" style="text-align:center; padding:32px 18px;">
+      <div class="clock-big" id="live-clock">--:--:--</div>
+      <div class="clock-sub" id="live-date"></div>
+      <button class="btn btn-primary" id="sync-time-btn" disabled>Sync System Time to Keyboard</button>
+      <div class="muted" id="kbd-time-readout" style="margin-top:14px;"></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-status">
+    <div class="card">
+      <h2>USB Filter (Hex)</h2>
+      <div class="grid-2">
+        <div class="field">
+          <label for="filter-vid">Vendor ID</label>
+          <input type="text" id="filter-vid" value="320f">
+        </div>
+        <div class="field">
+          <label for="filter-pid">Product ID</label>
+          <input type="text" id="filter-pid" value="5055">
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Device &amp; Current Configuration</h2>
+      <div class="btn-row" style="margin-bottom:12px;">
+        <button class="btn" id="refresh-status-btn" disabled>Refresh</button>
+        <button class="btn btn-danger" id="reset-btn" disabled>Reset Keyboard Config to Defaults</button>
+      </div>
+      <pre id="status-json">Not connected.</pre>
+    </div>
+  </section>
+</div>
+
+<div id="status-bar"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
