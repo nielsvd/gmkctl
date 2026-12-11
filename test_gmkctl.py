@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Unit tests for gmkctl.py using stdlib unittest and MockTransport."""
 
+import base64
 import datetime
+import http.client
 import io
+import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -108,6 +112,93 @@ class TestProtocol(unittest.TestCase):
             self.assertEqual(rc, 0)
             rc_err = gmkctl.main(["timesync", "--quiet"])
             self.assertEqual(rc_err, 1)
+
+
+class TestWebBridge(unittest.TestCase):
+    def setUp(self):
+        self.state = gmkctl.WebBridgeState(demo=True)
+        self.server = gmkctl.make_web_server("127.0.0.1", 0, Path(__file__).resolve().parent, self.state)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _req(self, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            hdrs = dict(headers or {})
+            if body is None:
+                conn.request("GET", path, headers=hdrs)
+            else:
+                hdrs["Content-Type"] = "application/json"
+                conn.request("POST", path, body=json.dumps(body).encode("utf-8"), headers=hdrs)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def test_static_and_bridge_endpoints(self):
+        code, html = self._req("/")
+        self.assertEqual(code, 200)
+        self.assertIn(b"<title>gmkctl</title>", html)
+
+        code, raw = self._req("/api/status?vid=320f&pid=5055")
+        self.assertEqual(code, 200)
+        st = json.loads(raw)
+        self.assertTrue(st["bridge"])
+        self.assertTrue(st["connected"])
+        self.assertIn("showImage", st["config"])
+
+        # Cross-origin POST rejected
+        code, _ = self._req("/api/timesync", {}, headers={"Origin": "https://evil.example"})
+        self.assertEqual(code, 403)
+
+        # Same-origin localhost POST accepted
+        code, raw = self._req("/api/preset", {"name": "matrix"}, headers={"Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["config"]["underglow"]["effect"], 15)
+
+        code, raw = self._req("/api/slot", {"slot": 2})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["config"]["showImage"], 2)
+
+        code, raw = self._req("/api/timesync", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["config"]["time"]["year"], datetime.datetime.now().year)
+
+        # Upload pre-encoded 64 KiB RGB565 frames (no Pillow needed)
+        frame_b64 = base64.b64encode(bytes(gmkctl.FRAME_PADDED_BYTES)).decode("ascii")
+        code, raw = self._req(
+            "/api/upload-frames",
+            {"slot0FramesB64": [frame_b64, frame_b64], "frameDuration": 140},
+        )
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["config"]["slot0Frames"], 2)
+        self.assertEqual(res["config"]["frameDuration"], 140)
+
+        # Progress endpoint returns dict
+        code, raw = self._req("/api/upload-progress")
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(raw)["active"])
+
+        # Raw PNG upload fallback
+        img = Image.new("RGB", (60, 40), (10, 20, 30))
+        bio = io.BytesIO()
+        img.save(bio, format="PNG")
+        code, raw = self._req(
+            "/api/upload",
+            {"slot0B64": base64.b64encode(bio.getvalue()).decode("ascii"), "fit": "contain", "frameDuration": 160},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["config"]["slot0Frames"], 1)
+
+        code, raw = self._req("/api/reset", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["config"]["slot0Frames"], 0)
 
 
 if __name__ == "__main__":

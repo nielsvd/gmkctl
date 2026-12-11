@@ -1,36 +1,27 @@
 # gmkctl
 
-A WebHID web app and Python CLI for Zuoya GMK keyboards with a built-in TFT display (such as the GMK87 and GMK104).
+A Python CLI and local web UI for Zuoya GMK keyboards with a built-in TFT display (such as the GMK87 and GMK104).
 
 ## What it can do
 
-- Sync the system date and time to the keyboard clock, including hourly background sync via launchd or cron
+- Sync the system date and time to the keyboard clock (including hourly background sync via launchd or cron)
 - Upload static images (PNG, JPEG, BMP, WebP) and animated GIFs to the two 240x135 display slots
 - Switch the active display between the clock, slot 0, and slot 1
 - Configure RGB underglow, indicator LED settings, win-key lock, and lighting presets
-- Read the current configuration from the keyboard or reset it to defaults
+- Read the current configuration or reset it to defaults
 
 ## What it cannot do
 
-- Run the WebHID UI in Firefox or Safari (requires Chrome, Edge, or another Chromium-based browser over `https://` or `http://localhost`)
-- Run the Python CLI on Windows (CLI supports macOS via IOKit/libhidapi and Linux via hidraw; use the WebHID UI on Windows)
+- Run on Windows (supports macOS via IOKit/libhidapi and Linux via hidraw)
 - Remap keys, edit VIA/QMK layers, or flash firmware
-- Upload more than 36 total animation frames across both slots by default (hardware flash limit; override with `--max-frames` in the CLI if your model supports more)
+- Upload more than 36 total animation frames across both slots by default (override with `--max-frames` if your model supports more)
 - Preserve an untouched display slot during an upload (the firmware overwrites display memory on each upload, so provide both slots if you want both populated)
 
 ## Getting started
 
-### Web UI (macOS, Linux, Windows)
+Requires Python 3.10+ on macOS or Linux. Uploading images from the CLI also requires Pillow (`pip install pillow` or `python3-pil`); the web UI and all other CLI commands use only the Python standard library.
 
-Open `index.html` over `https://` (for example via GitHub Pages) or serve the directory locally in Chrome or Edge:
-
-```bash
-python3 gmkctl.py web --open
-```
-
-Click "Connect Keyboard" and select your keyboard. To preview the interface without a keyboard connected, pass `--demo` or append `?demo` to the URL.
-
-On Linux, install the udev rule so Chrome and the CLI can open the hidraw device without root:
+On Linux, allow non-root hidraw access first:
 
 ```bash
 sudo cp 50-gmk.rules /etc/udev/rules.d/
@@ -38,9 +29,17 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
-### CLI (macOS and Linux)
+### Web UI
 
-Requires Python 3.10+. Clock sync, lighting, presets, slot switching, status, and reset use only the Python standard library. Uploading images from the CLI also requires Pillow (`pip install pillow` or `python3-pil`).
+Works in Firefox, Safari, Chrome, and Edge:
+
+```bash
+python3 gmkctl.py web --open
+```
+
+Pass `--demo` to preview the UI without a keyboard connected.
+
+### CLI
 
 ```bash
 chmod +x gmkctl.py
@@ -55,11 +54,11 @@ chmod +x gmkctl.py
 ./gmkctl.py upload --slot0 image.png --slot1 anim.gif --ms 100
 ```
 
-On macOS the CLI uses IOKit directly (pass `--backend hidapi` if you prefer Homebrew's `libhidapi`). If your keyboard uses a different USB VID/PID, pass `--vid` and `--pid`.
+On macOS the CLI uses IOKit directly (pass `--backend hidapi` to use Homebrew's `libhidapi`). Pass `--vid` and `--pid` if your model uses different USB IDs.
 
 ### Hourly clock sync on macOS (launchd)
 
-Save the following to `~/Library/LaunchAgents/com.gmkctl.timesync.plist` (replacing `/path/to/gmkctl.py` with the actual path):
+Save to `~/Library/LaunchAgents/com.gmkctl.timesync.plist` (updating `/path/to/gmkctl.py`):
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -84,15 +83,11 @@ Save the following to `~/Library/LaunchAgents/com.gmkctl.timesync.plist` (replac
 </plist>
 ```
 
-Load it with:
-
 ```bash
 launchctl load ~/Library/LaunchAgents/com.gmkctl.timesync.plist
 ```
 
-`--if-connected` exits cleanly with status 0 when the keyboard is unplugged.
-
-## Web UI screenshots
+## Web UI
 
 ![Display tab](docs/web-display.png)
 

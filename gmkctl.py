@@ -12,11 +12,11 @@ Pillow (PIL) is imported only when using the CLI `upload` command.
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import ctypes.util
 import datetime
 import errno
-import functools
 import http.server
 import io
 import json
@@ -24,7 +24,9 @@ import os
 import select
 import socketserver
 import sys
+import threading
 import time
+import urllib.parse
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
@@ -1734,20 +1736,395 @@ def cmd_reset(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_web(args: argparse.Namespace) -> int:
-    web_root = Path(__file__).resolve().parent
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(web_root))
+def _to_web_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Convert parse_config() dict to the camelCase format expected by app.js."""
+    ug = cfg["underglow"]
+    led = cfg["led"]
+    return {
+        "underglow": {
+            "effect": ug["effect"],
+            "effectName": ug["effect_name"],
+            "brightness": ug["brightness"],
+            "speed": ug["speed"],
+            "orientation": ug["orientation"],
+            "rainbow": ug["rainbow"],
+            "hue": ug["hue"],
+        },
+        "winlock": cfg["winlock"],
+        "led": {
+            "mode": led["mode"],
+            "modeName": led["mode_name"],
+            "saturation": led["saturation"],
+            "rainbow": led["rainbow"],
+            "color": led["color"],
+            "colorName": led["color_name"],
+        },
+        "showImage": cfg["show_image"],
+        "slot0Frames": cfg["slot0_frames"],
+        "time": cfg["time"],
+        "frameDuration": cfg["frame_duration"],
+        "slot1Frames": cfg["slot1_frames"],
+        "rawHex": cfg["raw_hex"],
+    }
+
+
+def _normalize_web_changes(changes: dict[str, Any]) -> dict[str, Any]:
+    out = dict(changes)
+    for src, dst in (
+        ("showImage", "show_image"),
+        ("slot0Frames", "slot0_frames"),
+        ("slot1Frames", "slot1_frames"),
+        ("frameDuration", "frame_duration"),
+    ):
+        if src in out and dst not in out:
+            out[dst] = out.pop(src)
+    return out
+
+
+class WebBridgeState:
+    """Thread-safe local HID bridge so Firefox, Safari, and any browser can use the web UI."""
+
+    def __init__(
+        self,
+        vendor_id: int = DEFAULT_VENDOR_ID,
+        product_id: int = DEFAULT_PRODUCT_ID,
+        interface: int = DEFAULT_INTERFACE,
+        device_path: str | None = None,
+        backend: str = "auto",
+        debug: bool = False,
+        demo: bool = False,
+        max_frames: int = DEFAULT_MAX_FRAMES,
+    ):
+        self.vendor_id = vendor_id
+        self.product_id = product_id
+        self.interface = interface
+        self.device_path = device_path
+        self.backend = backend
+        self.debug = debug
+        self.demo = demo
+        self.max_frames = max_frames
+        self._lock = threading.Lock()
+        self.upload_progress: dict[str, Any] = {"active": False, "sent": 0, "total": 0}
+        self._demo_transport = MockTransport() if demo else None
+        if self._demo_transport is not None:
+            self._demo_transport.config = apply_config_changes(
+                FACTORY_DEFAULT_CONFIG,
+                {
+                    "underglow": {
+                        "effect": 5, "brightness": 6, "speed": 4,
+                        "orientation": 1, "rainbow": 0,
+                        "hue": {"red": 0, "green": 200, "blue": 255},
+                    },
+                    "led": {"mode": 3, "saturation": 6, "rainbow": 0, "color": 4},
+                    "show_image": 0,
+                    "slot0_frames": 1,
+                    "slot1_frames": 1,
+                    "time": True,
+                },
+            )
+
+    def _run_with_keyboard(
+        self,
+        fn: Callable[[DeviceInfo, GMKKeyboard], Any],
+        vid: int | None = None,
+        pid: int | None = None,
+    ) -> Any:
+        use_vid = vid if vid is not None else self.vendor_id
+        use_pid = pid if pid is not None else self.product_id
+        with self._lock:
+            if self.demo and self._demo_transport is not None:
+                info = DeviceInfo(
+                    path="demo://mock",
+                    vendor_id=use_vid,
+                    product_id=use_pid,
+                    interface=self.interface,
+                    usage_page=VENDOR_USAGE_PAGE,
+                    product="GMK104 / GMK87 (demo)",
+                    manufacturer="Zuoya",
+                    backend="demo",
+                )
+                with self._demo_transport as tr:
+                    return fn(info, GMKKeyboard(tr, commit_delay=0.0))
+
+            info, tr = open_transport(
+                use_vid, use_pid, self.interface, self.device_path, self.backend, self.debug
+            )
+            with tr:
+                if getattr(tr, "device_info", None):
+                    info = tr.device_info
+                return fn(info, GMKKeyboard(tr))
+
+    def get_status(self, vid: int | None = None, pid: int | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "bridge": True,
+            "version": VERSION,
+            "demo": self.demo,
+            "backend": "demo" if self.demo else select_backend(self.backend),
+        }
+        try:
+            info, cfg = self._run_with_keyboard(lambda i, k: (i, k.read_config()), vid=vid, pid=pid)
+            payload["connected"] = True
+            payload["device"] = {
+                "product": info.product,
+                "vendorId": f"0x{info.vendor_id:04x}",
+                "productId": f"0x{info.product_id:04x}",
+                "path": info.path,
+                "backend": info.backend,
+            }
+            payload["config"] = _to_web_config(cfg)
+        except GMKError as exc:
+            payload["connected"] = False
+            payload["device"] = None
+            payload["config"] = None
+            payload["deviceError"] = str(exc)
+        return payload
+
+    def set_lighting(self, changes: dict[str, Any], vid: int | None = None, pid: int | None = None) -> dict[str, Any]:
+        norm = _normalize_web_changes(changes)
+        cfg = self._run_with_keyboard(lambda _, k: k.update_config(norm), vid=vid, pid=pid)
+        return {"config": _to_web_config(cfg)}
+
+    def apply_preset(self, name: str, vid: int | None = None, pid: int | None = None) -> dict[str, Any]:
+        if name not in BUILTIN_PRESETS:
+            raise GMKError(f"Unknown preset: {name}")
+        cfg = self._run_with_keyboard(
+            lambda _, k: k.update_config(BUILTIN_PRESETS[name]["config"]), vid=vid, pid=pid
+        )
+        return {"config": _to_web_config(cfg)}
+
+    def set_slot(self, slot: int, vid: int | None = None, pid: int | None = None) -> dict[str, Any]:
+        cfg = self._run_with_keyboard(lambda _, k: k.set_slot(slot), vid=vid, pid=pid)
+        return {"config": _to_web_config(cfg)}
+
+    def sync_time(self, vid: int | None = None, pid: int | None = None) -> dict[str, Any]:
+        cfg = self._run_with_keyboard(lambda _, k: k.sync_time(), vid=vid, pid=pid)
+        return {"config": _to_web_config(cfg)}
+
+    def reset(self, vid: int | None = None, pid: int | None = None) -> dict[str, Any]:
+        cfg = self._run_with_keyboard(lambda _, k: k.reset(), vid=vid, pid=pid)
+        return {"config": _to_web_config(cfg)}
+
+    def _upload_with_progress(
+        self,
+        s0: list[bytes] | None,
+        s1: list[bytes] | None,
+        frame_duration: int | None,
+        show_slot: int | None,
+        vid: int | None,
+        pid: int | None,
+    ) -> dict[str, Any]:
+        s0, s1, warnings = truncate_slot_frames(s0, s1, max_frames=self.max_frames)
+        total_frames = (len(s0) if s0 else 1) + (len(s1) if s1 else 1)
+        self.upload_progress = {"active": True, "sent": 0, "total": total_frames * FRAME_PADDED_BYTES}
+
+        def on_progress(sent: int, total: int) -> None:
+            self.upload_progress = {"active": True, "sent": sent, "total": total}
+
+        try:
+            cfg = self._run_with_keyboard(
+                lambda _, k: k.upload_frames(
+                    slot0_frames=s0,
+                    slot1_frames=s1,
+                    show_slot=show_slot,
+                    frame_duration=frame_duration,
+                    max_frames=self.max_frames,
+                    progress_cb=on_progress,
+                ),
+                vid=vid,
+                pid=pid,
+            )
+        finally:
+            self.upload_progress["active"] = False
+        return {"config": _to_web_config(cfg), "warnings": warnings}
+
+    def upload_encoded_frames(
+        self,
+        slot0_frames_b64: list[str] | None,
+        slot1_frames_b64: list[str] | None,
+        frame_duration: int | None = None,
+        show_slot: int | None = None,
+        vid: int | None = None,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        def decode_list(items: list[str] | None) -> list[bytes] | None:
+            if not items:
+                return None
+            out: list[bytes] = []
+            for item in items:
+                raw = base64.b64decode(item)
+                if len(raw) != FRAME_PADDED_BYTES:
+                    raise ValueError(f"Expected {FRAME_PADDED_BYTES}-byte RGB565 frame, got {len(raw)}")
+                out.append(raw)
+            return out
+
+        return self._upload_with_progress(
+            decode_list(slot0_frames_b64),
+            decode_list(slot1_frames_b64),
+            frame_duration,
+            show_slot,
+            vid,
+            pid,
+        )
+
+    def upload_raw_images(
+        self,
+        slot0_b64: str | None,
+        slot1_b64: str | None,
+        fit: str = "cover",
+        frame_duration: int | None = None,
+        show_slot: int | None = None,
+        vid: int | None = None,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        s0 = load_image_frames(base64.b64decode(slot0_b64), fit=fit) if slot0_b64 else None
+        s1 = load_image_frames(base64.b64decode(slot1_b64), fit=fit) if slot1_b64 else None
+        return self._upload_with_progress(s0, s1, frame_duration, show_slot, vid, pid)
+
+
+def _parse_optional_hex(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, int):
+        return value
+    return int(str(value), 16)
+
+
+def make_web_server(
+    host: str,
+    port: int,
+    web_root: Path,
+    state: WebBridgeState,
+) -> socketserver.ThreadingTCPServer:
+    max_body_bytes = 24 * 1024 * 1024  # 24 MiB cap for multi-frame uploads
+    allowed_origins = {"127.0.0.1", "localhost", "::1"}
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, directory=str(web_root), **kwargs)
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            if state.debug:
+                super().log_message(fmt, *args)
+
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_origin(self) -> bool:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True
+            parsed = urllib.parse.urlparse(origin)
+            return parsed.hostname in allowed_origins
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > max_body_bytes:
+                raise GMKError("Request body too large")
+            if length == 0:
+                return {}
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/status":
+                qs = urllib.parse.parse_qs(parsed.query)
+                try:
+                    vid = _parse_optional_hex(qs.get("vid", [None])[0])
+                    pid = _parse_optional_hex(qs.get("pid", [None])[0])
+                except ValueError as exc:
+                    self._send_json(400, {"error": f"Invalid VID/PID: {exc}"})
+                    return
+                self._send_json(200, state.get_status(vid=vid, pid=pid))
+                return
+            if parsed.path == "/api/upload-progress":
+                self._send_json(200, state.upload_progress)
+                return
+            if parsed.path.startswith("/api/"):
+                self._send_json(404, {"error": "Not found"})
+                return
+            super().do_GET()
+
+        def do_POST(self) -> None:
+            if not self._check_origin():
+                self._send_json(403, {"error": "Cross-origin requests are not allowed"})
+                return
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                body = self._read_json()
+                vid = _parse_optional_hex(body.pop("vid", None))
+                pid = _parse_optional_hex(body.pop("pid", None))
+                if path == "/api/lighting":
+                    self._send_json(200, state.set_lighting(body, vid=vid, pid=pid))
+                elif path == "/api/preset":
+                    self._send_json(200, state.apply_preset(str(body.get("name", "")), vid=vid, pid=pid))
+                elif path == "/api/slot":
+                    self._send_json(200, state.set_slot(int(body["slot"]), vid=vid, pid=pid))
+                elif path == "/api/timesync":
+                    self._send_json(200, state.sync_time(vid=vid, pid=pid))
+                elif path == "/api/reset":
+                    self._send_json(200, state.reset(vid=vid, pid=pid))
+                elif path == "/api/upload-frames":
+                    self._send_json(
+                        200,
+                        state.upload_encoded_frames(
+                            slot0_frames_b64=body.get("slot0FramesB64"),
+                            slot1_frames_b64=body.get("slot1FramesB64"),
+                            frame_duration=body.get("frameDuration"),
+                            show_slot=body.get("showSlot"),
+                            vid=vid,
+                            pid=pid,
+                        ),
+                    )
+                elif path == "/api/upload":
+                    self._send_json(
+                        200,
+                        state.upload_raw_images(
+                            slot0_b64=body.get("slot0B64"),
+                            slot1_b64=body.get("slot1B64"),
+                            fit=str(body.get("fit", "cover")),
+                            frame_duration=body.get("frameDuration"),
+                            show_slot=body.get("showSlot"),
+                            vid=vid,
+                            pid=pid,
+                        ),
+                    )
+                else:
+                    self._send_json(404, {"error": "Not found"})
+            except (GMKError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:  # pragma: no cover
+                self._send_json(500, {"error": str(exc)})
 
     class Server(socketserver.ThreadingTCPServer):
         allow_reuse_address = True
         daemon_threads = True
 
-    with Server((args.host, args.port), handler) as server:
+    return Server((host, port), Handler)
+
+
+def cmd_web(args: argparse.Namespace) -> int:
+    web_root = Path(__file__).resolve().parent
+    state = WebBridgeState(
+        vendor_id=args.vid,
+        product_id=args.pid,
+        interface=args.interface,
+        device_path=args.device,
+        backend=args.backend,
+        debug=args.debug,
+        demo=args.demo,
+        max_frames=args.max_frames,
+    )
+    with make_web_server(args.host, args.port, web_root, state) as server:
         port = server.server_address[1]
-        suffix = "?demo" if args.demo else ""
-        url = f"http://{args.host}:{port}/{suffix}"
-        print(f"Serving WebHID UI on {url}")
-        print("Press Ctrl+C to stop.")
+        url = f"http://{args.host}:{port}/"
+        print(f"Serving gmkctl web UI (local bridge) on {url}" + (" (demo mode)" if args.demo else ""))
+        print("Works in Firefox, Safari, Chrome, and Edge. Press Ctrl+C to stop.")
         if args.open:
             webbrowser.open(url)
         try:
@@ -1827,11 +2204,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_reset = sub.add_parser("reset", help="Reset keyboard configuration to factory defaults")
     p_reset.set_defaults(func=cmd_reset)
 
-    p_web = sub.add_parser("web", help="Serve the local WebHID UI on localhost")
+    p_web = sub.add_parser("web", help="Serve the web UI with local HID bridge (works in Firefox, Safari, Chrome, Edge)")
     p_web.add_argument("--host", default="127.0.0.1")
     p_web.add_argument("--port", type=int, default=8765)
     p_web.add_argument("--open", action="store_true", help="Open in default browser")
-    p_web.add_argument("--demo", action="store_true", help="Open with ?demo mock keyboard")
+    p_web.add_argument("--demo", action="store_true", help="Run bridge with an in-memory mock keyboard")
+    p_web.add_argument("--max-frames", type=int, default=DEFAULT_MAX_FRAMES)
     p_web.set_defaults(func=cmd_web)
 
     return parser
